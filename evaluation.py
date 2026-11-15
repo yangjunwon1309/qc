@@ -65,6 +65,7 @@ def evaluate(
     observation_shape=None,
     action_dim=None,
     action_selector=None,
+    bc_only=False,
 ):
     """Evaluate the agent in the environment.
 
@@ -80,7 +81,20 @@ def evaluate(
     Returns:
         A tuple containing the statistics, trajectories, and rendered videos.
     """
-    actor_fn = supply_rng(agent.sample_actions, rng=jax.random.PRNGKey(np.random.randint(0, 2**32)))
+    if bc_only:
+        def sample_bc(observations, rng=None):
+            action_size = agent.config['action_dim'] * (
+                agent.config['horizon_length'] if agent.config['action_chunking'] else 1
+            )
+            noises = jax.random.normal(
+                rng,
+                (*observations.shape[: -len(agent.config['ob_dims'])], action_size),
+            )
+            return agent.compute_flow_actions(observations, noises)
+
+        actor_fn = supply_rng(sample_bc, rng=jax.random.PRNGKey(np.random.randint(0, 2**32)))
+    else:
+        actor_fn = supply_rng(agent.sample_actions, rng=jax.random.PRNGKey(np.random.randint(0, 2**32)))
     trajs = []
     stats = defaultdict(list)
     selector_diagnostics = []

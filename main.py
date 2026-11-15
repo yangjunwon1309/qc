@@ -27,6 +27,7 @@ flags.DEFINE_string('env_name', 'cube-triple-play-singletask-task2-v0', 'Environ
 flags.DEFINE_string('save_dir', 'exp/', 'Save directory.')
 flags.DEFINE_string('graph_targets', None, 'GraphCritic targets.npz/JSON pair for offline graph-critic training.')
 flags.DEFINE_string('graph_dataset_id', None, 'Expected dataset ID recorded in the graph target metadata.')
+flags.DEFINE_string('graph_expected_hash', None, 'Expected graph hash recorded by the target artifact.')
 flags.DEFINE_string('graph_target_provenance', None, 'Resolved provenance of graph targets; populated from target JSON.')
 flags.DEFINE_string('direct_q_config', None, 'direct graph-Q scorer JSON configuration.')
 flags.DEFINE_bool('eval_bc_also', False, 'Evaluate the same actor checkpoint with one unscored BC proposal.')
@@ -113,6 +114,11 @@ def _provenance_csv_value(provenance):
     if provenance.get('kind') == 'oracle_upper_bound':
         return f"oracle_upper_bound|oracle_np_max={provenance['oracle_np_max']}"
     return 'learned'
+
+
+def _validate_graph_expected_hash(targets, expected_graph_hash):
+    if expected_graph_hash is not None and targets.graph_hash != expected_graph_hash:
+        raise ValueError('loaded graph target hash does not match --graph_expected_hash')
 
 
 def _load_direct_q_provenance(config_path):
@@ -248,9 +254,11 @@ def main(_):
         else:
             eval_bc_prefix = False
     else:
-        if FLAGS.direct_q_config is not None or FLAGS.eval_bc_also:
-            raise ValueError('--direct_q_config and --eval_bc_also require graph_direct mode')
-        eval_bc_prefix = False
+        if FLAGS.direct_q_config is not None:
+            raise ValueError('--direct_q_config requires graph_direct mode')
+        # Evaluate the actor's single unscored BC proposal alongside its
+        # configured policy (including TD and graph best-of-N runs).
+        eval_bc_prefix = bool(FLAGS.eval_bc_also)
     if FLAGS.ogbench_dataset_dir is not None and FLAGS.ogbench_dataset_path is not None:
         raise ValueError('choose either --ogbench_dataset_dir or --ogbench_dataset_path')
     if graph_mode and FLAGS.ogbench_dataset_dir is not None:
@@ -301,6 +309,7 @@ def main(_):
             expected_dataset_id=FLAGS.graph_dataset_id,
             require_loss_mask=True,
         )
+        _validate_graph_expected_hash(targets, FLAGS.graph_expected_hash)
         if targets.unit != config.get('graph_target_unit', 'steps'):
             raise ValueError('graph target unit does not match --agent.graph_target_unit')
         if targets.kind != graph_target_kind:
@@ -469,6 +478,10 @@ def main(_):
                         ),
                     }
                 )
+                bc_info['graph_target_provenance'] = provenance_csv
+                logger.log(bc_info, 'eval_bc', step=log_step)
+            elif eval_bc_prefix:
+                bc_info, _, _ = evaluate(**eval_kwargs, bc_only=True)
                 bc_info['graph_target_provenance'] = provenance_csv
                 logger.log(bc_info, 'eval_bc', step=log_step)
 
