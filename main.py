@@ -1,4 +1,4 @@
-import glob, tqdm, wandb, os, json, random, time, jax
+import glob, tqdm, wandb, os, json, random, time, jax, hashlib
 from pathlib import Path
 from absl import app, flags
 from ml_collections import config_flags
@@ -26,9 +26,13 @@ flags.DEFINE_integer('seed', 0, 'Random seed.')
 flags.DEFINE_string('env_name', 'cube-triple-play-singletask-task2-v0', 'Environment (dataset) name.')
 flags.DEFINE_string('save_dir', 'exp/', 'Save directory.')
 flags.DEFINE_string('graph_targets', None, 'GraphCritic targets.npz/JSON pair for offline graph-critic training.')
+flags.DEFINE_string('graph_target_values', None, 'Optional row-aligned float32 .npy target values to mmap during training.')
 flags.DEFINE_string('graph_dataset_id', None, 'Expected dataset ID recorded in the graph target metadata.')
 flags.DEFINE_string('graph_expected_hash', None, 'Expected graph hash recorded by the target artifact.')
 flags.DEFINE_string('graph_target_provenance', None, 'Resolved provenance of graph targets; populated from target JSON.')
+flags.DEFINE_string('bc_weights', None, 'Row-aligned float32 BC sample weights (.npy) for graph_adv mode.')
+flags.DEFINE_string('bc_weight_expected_hash', None, 'Expected SHA256 content hash for BC weights.')
+flags.DEFINE_string('bc_weight_dataset_id', None, 'Expected robomimic dataset ID for BC weights.')
 flags.DEFINE_string('direct_q_config', None, 'direct graph-Q scorer JSON configuration.')
 flags.DEFINE_bool('eval_bc_also', False, 'Evaluate the same actor checkpoint with one unscored BC proposal.')
 
@@ -119,6 +123,16 @@ def _provenance_csv_value(provenance):
 def _validate_graph_expected_hash(targets, expected_graph_hash):
     if expected_graph_hash is not None and targets.graph_hash != expected_graph_hash:
         raise ValueError('loaded graph target hash does not match --graph_expected_hash')
+
+
+def _array_content_sha256(array):
+    value = np.asarray(array)
+    digest = hashlib.sha256()
+    digest.update(value.dtype.str.encode() + b'\0')
+    digest.update(json.dumps(list(value.shape), separators=(',', ':')).encode() + b'\0')
+    contiguous = np.ascontiguousarray(value)
+    digest.update(memoryview(contiguous).cast('B'))
+    return digest.hexdigest()
 
 
 def _load_direct_q_provenance(config_path):
@@ -335,12 +349,63 @@ def main(_):
         expected_valid = _qc_chunk_valid(train_dataset['terminals'], FLAGS.horizon_length)
         if not np.array_equal(targets.valid, expected_valid):
             raise ValueError('graph target validity does not match QC sample_sequence boundaries')
+        graph_target_values = targets.y
+        if FLAGS.graph_target_values is not None:
+            values_path = Path(FLAGS.graph_target_values)
+            values_meta_path = values_path.with_suffix('.json')
+            values_meta = json.loads(values_meta_path.read_text())
+            target_meta = json.loads(Path(FLAGS.graph_targets).with_suffix('.json').read_text())
+            mmap_values = np.load(values_path, mmap_mode='r', allow_pickle=False)
+            if mmap_values.dtype != np.float32 or mmap_values.shape != (len(train_dataset['observations']),):
+                raise ValueError('graph target values must be a row-aligned float32 vector')
+            if values_meta.get('row_count') != len(mmap_values) or values_meta.get('dataset_id') != FLAGS.graph_dataset_id:
+                raise ValueError('graph target values metadata dataset ID or row count is invalid')
+            if values_meta.get('graph_hash') != targets.graph_hash:
+                raise ValueError('graph target values graph hash does not match the target artifact')
+            if values_meta.get('target_content_hash') != target_meta.get('content_hash'):
+                raise ValueError('graph target values do not match the canonical target content hash')
+            if values_meta.get('values_content_sha256') != _array_content_sha256(mmap_values):
+                raise ValueError('graph target values content hash verification failed')
+            if not np.array_equal(mmap_values, targets.y):
+                raise ValueError('graph target memmap values differ from the canonical target artifact')
+            graph_target_values = mmap_values
         train_dataset = dict(train_dataset)
-        train_dataset['graph_target'] = targets.y
+        train_dataset['graph_target'] = graph_target_values
         train_dataset['graph_target_valid'] = targets.valid
         train_dataset['graph_target_loss_mask'] = targets.loss_mask
     elif graph_mode:
         raise ValueError('--agent.critic_mode=graph requires --graph_targets')
+    if FLAGS.graph_target_values is not None and FLAGS.graph_targets is None:
+        raise ValueError('--graph_target_values requires --graph_targets')
+
+    bc_weight_mode = config.get('bc_weight_mode', 'none')
+    if bc_weight_mode not in {'none', 'graph_adv'}:
+        raise ValueError("--agent.bc_weight_mode must be 'none' or 'graph_adv'")
+    if bc_weight_mode == 'none':
+        if FLAGS.bc_weights is not None:
+            raise ValueError('--bc_weights is only valid with --agent.bc_weight_mode=graph_adv')
+    else:
+        if FLAGS.bc_weights is None or FLAGS.bc_weight_expected_hash is None or FLAGS.bc_weight_dataset_id is None:
+            raise ValueError('graph_adv requires --bc_weights, --bc_weight_expected_hash, and --bc_weight_dataset_id')
+        if not config.get('action_chunking') or FLAGS.horizon_length != 5:
+            raise ValueError('graph_adv currently requires five-step action chunking')
+        metadata_path = Path(FLAGS.bc_weights).with_suffix('.json')
+        metadata = json.loads(metadata_path.read_text())
+        weights = np.load(FLAGS.bc_weights, mmap_mode='r', allow_pickle=False)
+        if weights.dtype != np.float32 or weights.shape != (len(train_dataset['observations']),):
+            raise ValueError('BC weights must be a row-aligned float32 vector matching the complete QC dataset')
+        if metadata.get('row_count') != len(weights) or metadata.get('dataset_id') != FLAGS.bc_weight_dataset_id:
+            raise ValueError('BC weight metadata dataset ID or row count does not match the requested dataset')
+        if metadata.get('weights_content_sha256') != FLAGS.bc_weight_expected_hash:
+            raise ValueError('BC weight metadata content hash does not match --bc_weight_expected_hash')
+        if _array_content_sha256(weights) != FLAGS.bc_weight_expected_hash:
+            raise ValueError('BC weight array content hash verification failed')
+        if _array_content_sha256(train_dataset['observations']) != metadata.get('qc_observations_content_sha256'):
+            raise ValueError('BC weight row order does not match the QC observation array')
+        if not np.all(np.isfinite(weights)) or np.any(weights < 0.0):
+            raise ValueError('BC weights must be finite and non-negative')
+        train_dataset = dict(train_dataset)
+        train_dataset['bc_weight'] = weights
 
     # house keeping
     random.seed(FLAGS.seed)

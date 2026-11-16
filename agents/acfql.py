@@ -12,6 +12,17 @@ from utils.flax_utils import ModuleDict, TrainState, nonpytree_field
 from utils.networks import ActorVectorField, Value
 
 
+def bc_flow_chunk_loss(error, valid, *, mode='none', weight=None):
+    """BC flow loss with optional row weights; `none` preserves the legacy op."""
+    if mode == 'none':
+        return jnp.mean(error * valid[..., None])
+    if mode != 'graph_adv':
+        raise ValueError("bc_weight_mode must be 'none' or 'graph_adv'")
+    if weight is None:
+        raise ValueError("graph_adv BC loss requires per-row weights")
+    return jnp.mean(error * valid[..., None] * weight.reshape((-1, 1, 1)))
+
+
 def _masked_spearman(prediction, target, mask):
     """JAX-compatible Spearman correlation with average ranks for ties."""
     prediction = jnp.ravel(prediction)
@@ -161,11 +172,14 @@ class ACFQLAgent(flax.struct.PyTreeNode):
 
         # only bc on the valid chunk indices
         if self.config["action_chunking"]:
-            bc_flow_loss = jnp.mean(
-                jnp.reshape(
-                    (pred - vel) ** 2, 
-                    (batch_size, self.config["horizon_length"], self.config["action_dim"]) 
-                ) * batch["valid"][..., None]
+            chunk_error = jnp.reshape(
+                (pred - vel) ** 2,
+                (batch_size, self.config["horizon_length"], self.config["action_dim"]),
+            )
+            weight_mode = self.config.get('bc_weight_mode', 'none')
+            bc_flow_loss = bc_flow_chunk_loss(
+                chunk_error, batch["valid"], mode=weight_mode,
+                weight=batch.get('bc_weight') if weight_mode == 'graph_adv' else None,
             )
         else:
             bc_flow_loss = jnp.mean(jnp.square(pred - vel))
@@ -445,6 +459,7 @@ def get_config():
             actor_type="distill-ddpg",
             actor_num_samples=32,  # for actor_type="best-of-n" only
             critic_mode='td',  # 'td' baseline or offline graph-cost regression.
+            bc_weight_mode='none',  # Optional graph-advantage row weights.
             graph_target_unit='steps',
             graph_target_kind='regret',
             graph_target_gamma=0.99,
