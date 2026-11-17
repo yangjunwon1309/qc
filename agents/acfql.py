@@ -23,6 +23,11 @@ def bc_flow_chunk_loss(error, valid, *, mode='none', weight=None):
     return jnp.mean(error * valid[..., None] * weight.reshape((-1, 1, 1)))
 
 
+def _combine_contrast_pair_loss(data_loss, contrast_loss=None):
+    """Keep the original graph loss exactly when contrast pairs are disabled."""
+    return data_loss if contrast_loss is None else data_loss + contrast_loss
+
+
 def _masked_spearman(prediction, target, mask):
     """JAX-compatible Spearman correlation with average ranks for ties."""
     prediction = jnp.ravel(prediction)
@@ -131,6 +136,25 @@ class ACFQLAgent(flax.struct.PyTreeNode):
                     f'{prefix}_target_mean': target_mean,
                     f'{prefix}_max': q.max(),
                     f'{prefix}_min': q.min(),
+                })
+            if 'contrast_observations' in batch:
+                required = {'contrast_actions', 'contrast_target'}
+                if not required.issubset(batch):
+                    raise ValueError('contrast critic batch is missing actions or targets')
+                contrast_actions = jnp.reshape(
+                    batch['contrast_actions'], (batch['contrast_actions'].shape[0], -1)
+                )
+                contrast_q = self.network.select('critic')(
+                    batch['contrast_observations'], actions=contrast_actions, params=grad_params
+                )
+                contrast_target = jnp.reshape(batch['contrast_target'], (-1,))
+                if contrast_target.shape[0] != contrast_q.shape[1]:
+                    raise ValueError('contrast pair target count does not match critic predictions')
+                contrast_loss = jnp.mean(jnp.square(jax.nn.softplus(contrast_q) - contrast_target[None, :]))
+                critic_loss = _combine_contrast_pair_loss(critic_loss, contrast_loss)
+                metrics.update({
+                    'contrast_pair_loss': contrast_loss,
+                    'contrast_pair_count': jnp.asarray(contrast_target.shape[0], dtype=jnp.float32),
                 })
             return critic_loss, metrics
 

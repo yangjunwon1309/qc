@@ -33,6 +33,10 @@ flags.DEFINE_string('graph_target_provenance', None, 'Resolved provenance of gra
 flags.DEFINE_string('bc_weights', None, 'Row-aligned float32 BC sample weights (.npy) for graph_adv mode.')
 flags.DEFINE_string('bc_weight_expected_hash', None, 'Expected SHA256 content hash for BC weights.')
 flags.DEFINE_string('bc_weight_dataset_id', None, 'Expected robomimic dataset ID for BC weights.')
+flags.DEFINE_string('contrast_pairs', None, 'Manifest for row-aligned graph critic contrast pairs.')
+flags.DEFINE_string('contrast_pair_expected_hash', None, 'Expected aggregate contrast-pair content hash.')
+flags.DEFINE_string('contrast_pair_dataset_id', None, 'Expected robomimic dataset ID for contrast pairs.')
+flags.DEFINE_string('contrast_pair_graph_hash', None, 'Expected graph hash for contrast pair targets.')
 flags.DEFINE_string('direct_q_config', None, 'direct graph-Q scorer JSON configuration.')
 flags.DEFINE_bool('eval_bc_also', False, 'Evaluate the same actor checkpoint with one unscored BC proposal.')
 
@@ -133,6 +137,60 @@ def _array_content_sha256(array):
     contiguous = np.ascontiguousarray(value)
     digest.update(memoryview(contiguous).cast('B'))
     return digest.hexdigest()
+
+
+def _load_contrast_pairs(manifest_path, expected_hash, expected_dataset_id, expected_graph_hash,
+                         train_dataset, graph_target_loss_mask, horizon):
+    """Validate pair triplets and return read-only memmaps without copying observations."""
+    if manifest_path is None:
+        return None
+    manifest_path = Path(manifest_path)
+    metadata = json.loads(manifest_path.read_text())
+    pair_dir = manifest_path.parent
+    x_row = np.load(pair_dir / metadata['arrays']['x_row'], mmap_mode='r', allow_pickle=False)
+    y_row = np.load(pair_dir / metadata['arrays']['y_row'], mmap_mode='r', allow_pickle=False)
+    target = np.load(pair_dir / metadata['arrays']['target'], mmap_mode='r', allow_pickle=False)
+    arrays = {'x_row': x_row, 'y_row': y_row, 'target': target}
+    expected_dtypes = {'x_row': np.dtype(np.int32), 'y_row': np.dtype(np.int32), 'target': np.dtype(np.float32)}
+    if any(arr.dtype != expected_dtypes[name] or arr.ndim != 1 for name, arr in arrays.items()):
+        raise ValueError('contrast pair arrays must be one-dimensional int32/int32/float32 triplets')
+    if len(x_row) == 0 or len(x_row) != len(y_row) or len(x_row) != len(target):
+        raise ValueError('contrast pair arrays must have the same non-zero row count')
+    if metadata.get('row_count') != len(x_row):
+        raise ValueError('contrast pair manifest row count is incorrect')
+    if metadata.get('dataset_id') != expected_dataset_id or metadata.get('dataset_row_count') != len(train_dataset['observations']):
+        raise ValueError('contrast pair dataset ID or dataset row count is incorrect')
+    if metadata.get('graph_hash') != expected_graph_hash:
+        raise ValueError('contrast pair graph hash does not match the loaded graph target')
+    if expected_hash is None or metadata.get('pairs_content_sha256') != expected_hash:
+        raise ValueError('contrast pair aggregate content hash does not match the expected hash')
+    for name, arr in arrays.items():
+        if _array_content_sha256(arr) != metadata.get(f'{name}_sha256'):
+            raise ValueError(f'contrast pair {name} content hash verification failed')
+    digest = hashlib.sha256()
+    for name in ('x_row', 'y_row', 'target'):
+        digest.update(bytes.fromhex(metadata[f'{name}_sha256']))
+    if digest.hexdigest() != metadata.get('pairs_content_sha256'):
+        raise ValueError('contrast pair aggregate content hash verification failed')
+    row_count = len(train_dataset['observations'])
+    if np.any(x_row < 0) or np.any(y_row < 0) or np.any(x_row + horizon >= row_count) or np.any(y_row + horizon >= row_count):
+        raise ValueError('contrast pair row indices are outside the QC dataset')
+    if not np.all(np.isfinite(target)):
+        raise ValueError('contrast pair targets must be finite')
+    if _array_content_sha256(train_dataset['observations']) != metadata.get('qc_observations_content_sha256'):
+        raise ValueError('contrast pair x-row ordering does not match the QC observations')
+    if (graph_target_loss_mask is None or not np.all(graph_target_loss_mask[x_row])
+            or not np.all(graph_target_loss_mask[y_row])
+            or not np.all(graph_target_loss_mask[x_row + horizon])
+            or not np.all(graph_target_loss_mask[y_row + horizon])):
+        raise ValueError('contrast pair rows must belong to the graph target training loss mask')
+    terminals = np.asarray(train_dataset['terminals']).reshape(-1) > 0
+    demo_id = np.cumsum(terminals, dtype=np.int64)
+    if np.any(demo_id[x_row] == demo_id[y_row]):
+        raise ValueError('contrast neighbor rows must come from a different demonstration')
+    if np.any(demo_id[x_row] != demo_id[x_row + horizon]) or np.any(demo_id[y_row] != demo_id[y_row + horizon]):
+        raise ValueError('contrast pair action chunks must remain within one demonstration')
+    return {'x_row': x_row, 'y_row': y_row, 'target': target, 'metadata': metadata}
 
 
 def _load_direct_q_provenance(config_path):
@@ -378,6 +436,34 @@ def main(_):
     if FLAGS.graph_target_values is not None and FLAGS.graph_targets is None:
         raise ValueError('--graph_target_values requires --graph_targets')
 
+    contrast_pairs = None
+    if FLAGS.contrast_pairs is not None:
+        if not graph_mode or FLAGS.graph_targets is None:
+            raise ValueError('--contrast_pairs requires graph critic mode and graph targets')
+        if FLAGS.online_steps > 0 or FLAGS.horizon_length != 5:
+            raise ValueError('contrast pairs require offline-only five-step chunk training')
+        if (FLAGS.contrast_pair_expected_hash is None or FLAGS.contrast_pair_dataset_id is None
+                or FLAGS.contrast_pair_graph_hash is None):
+            raise ValueError('--contrast_pairs requires expected hash, dataset ID, and graph hash')
+        contrast_pairs = _load_contrast_pairs(
+            FLAGS.contrast_pairs,
+            FLAGS.contrast_pair_expected_hash,
+            FLAGS.contrast_pair_dataset_id,
+            FLAGS.contrast_pair_graph_hash,
+            train_dataset,
+            train_dataset.get('graph_target_loss_mask'),
+            FLAGS.horizon_length,
+        )
+        train_dataset = dict(train_dataset)
+        print(
+            f"Loaded {len(contrast_pairs['x_row'])} memmapped contrast pairs "
+            f"({contrast_pairs['metadata']['pairs_content_sha256']})",
+            flush=True,
+        )
+    elif any(value is not None for value in (
+            FLAGS.contrast_pair_expected_hash, FLAGS.contrast_pair_dataset_id, FLAGS.contrast_pair_graph_hash)):
+        raise ValueError('contrast pair metadata flags require --contrast_pairs')
+
     bc_weight_mode = config.get('bc_weight_mode', 'none')
     if bc_weight_mode not in {'none', 'graph_adv'}:
         raise ValueError("--agent.bc_weight_mode must be 'none' or 'graph_adv'")
@@ -492,6 +578,17 @@ def main(_):
             train_dataset = process_train_dataset(train_dataset)
 
         batch = train_dataset.sample_sequence(config['batch_size'], sequence_length=FLAGS.horizon_length, discount=discount)
+
+        if contrast_pairs is not None:
+            pair_indices = np.random.randint(len(contrast_pairs['x_row']), size=config['batch_size'])
+            x_rows = np.asarray(contrast_pairs['x_row'][pair_indices], dtype=np.int64)
+            y_rows = np.asarray(contrast_pairs['y_row'][pair_indices], dtype=np.int64)
+            action_rows = y_rows[:, None] + np.arange(FLAGS.horizon_length, dtype=np.int64)[None, :]
+            batch.update({
+                'contrast_observations': train_dataset['observations'][x_rows],
+                'contrast_actions': train_dataset['actions'][action_rows],
+                'contrast_target': np.asarray(contrast_pairs['target'][pair_indices], dtype=np.float32),
+            })
 
         agent, offline_info = agent.update(batch)
 
