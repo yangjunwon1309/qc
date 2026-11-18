@@ -64,6 +64,8 @@ class ACFQLAgent(flax.struct.PyTreeNode):
 
     def _actor_q(self, observations, actions, *, best_of_n=False):
         """Return values with the actor's maximize convention in either mode."""
+        if self.config.get('bc_only', False):
+            return jnp.zeros(actions.shape[:-1], dtype=actions.dtype)
         qs = self.network.select('critic')(observations, actions=actions)
         if self.config.get('critic_mode', 'td') == 'graph_direct':
             # The external direct-Q scorer selects actions outside the JAX
@@ -80,6 +82,9 @@ class ACFQLAgent(flax.struct.PyTreeNode):
 
     def critic_loss(self, batch, grad_params, rng):
         """Compute the FQL critic loss."""
+
+        if self.config.get('bc_only', False):
+            return jnp.zeros((), dtype=jnp.float32), {'critic_loss': jnp.zeros((), dtype=jnp.float32)}
 
         if self.config.get('critic_mode', 'td') == 'graph_direct':
             return jnp.zeros((), dtype=jnp.float32), {'critic_loss': jnp.zeros((), dtype=jnp.float32)}
@@ -244,7 +249,11 @@ class ACFQLAgent(flax.struct.PyTreeNode):
 
         rng, actor_rng, critic_rng = jax.random.split(rng, 3)
 
-        critic_loss, critic_info = self.critic_loss(batch, grad_params, critic_rng)
+        if self.config.get('bc_only', False):
+            critic_loss = jnp.zeros((), dtype=jnp.float32)
+            critic_info = {'critic_loss': critic_loss}
+        else:
+            critic_loss, critic_info = self.critic_loss(batch, grad_params, critic_rng)
         for k, v in critic_info.items():
             info[f'critic/{k}'] = v
 
@@ -274,9 +283,9 @@ class ACFQLAgent(flax.struct.PyTreeNode):
 
         new_network, info = agent.network.apply_loss_fn(loss_fn=loss_fn)
         mode = agent.config.get('critic_mode', 'td')
-        if mode not in {'graph', 'graph_direct'}:
+        if not agent.config.get('bc_only', False) and mode not in {'graph', 'graph_direct'}:
             agent.target_update(new_network, 'critic')
-        elif mode == 'graph_direct':
+        elif mode == 'graph_direct' or agent.config.get('bc_only', False):
             # Keep the unused critic and target critic bit-identical even when
             # a caller supplies AdamW/weight decay in the shared optimizer.
             params = flax.core.unfreeze(new_network.params)
@@ -484,6 +493,7 @@ def get_config():
             actor_num_samples=32,  # for actor_type="best-of-n" only
             critic_mode='td',  # 'td' baseline or offline graph-cost regression.
             bc_weight_mode='none',  # Optional graph-advantage row weights.
+            bc_only=False,  # Train and sample only the flow-BC actor; keep critics inert.
             graph_target_unit='steps',
             graph_target_kind='regret',
             graph_target_gamma=0.99,

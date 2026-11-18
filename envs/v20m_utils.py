@@ -184,3 +184,38 @@ class AbsoluteActionHistoryWrapper(gym.Wrapper):
     def step(self, action):
         observation, reward, terminated, truncated, info = self.env.step(self._decode_action(action))
         return self._observation(observation), reward, terminated, truncated, info
+
+
+class ObservationHistoryWrapper(gym.Wrapper):
+    """Optionally canonicalize live poses and stack [previous, current] observations."""
+
+    def __init__(self, env, *, two_frame_history: bool, canonicalize_relative_pose: bool = False):
+        super().__init__(env)
+        self.two_frame_history = bool(two_frame_history)
+        self.canonicalize_relative_pose = bool(canonicalize_relative_pose)
+        self._previous_observation = None
+        if self.two_frame_history:
+            self.observation_space = Box(
+                low=np.concatenate((env.observation_space.low, env.observation_space.low), axis=-1),
+                high=np.concatenate((env.observation_space.high, env.observation_space.high), axis=-1),
+                dtype=env.observation_space.dtype,
+            )
+
+    def _observation(self, current):
+        current = np.asarray(current, dtype=np.float32)
+        if self.canonicalize_relative_pose:
+            current = canonicalize_relative_pose(current)
+        if not self.two_frame_history:
+            return current
+        previous = current if self._previous_observation is None else self._previous_observation
+        self._previous_observation = current.copy()
+        return np.concatenate((previous, current), axis=-1)
+
+    def reset(self, **kwargs):
+        observation, info = self.env.reset(**kwargs)
+        self._previous_observation = None
+        return self._observation(observation), info
+
+    def step(self, action):
+        observation, reward, terminated, truncated, info = self.env.step(action)
+        return self._observation(observation), reward, terminated, truncated, info

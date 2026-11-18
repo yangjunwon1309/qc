@@ -66,6 +66,7 @@ def evaluate(
     action_dim=None,
     action_selector=None,
     bc_only=False,
+    reset_seed_start=None,
 ):
     """Evaluate the agent in the environment.
 
@@ -104,7 +105,10 @@ def evaluate(
         traj = defaultdict(list)
         should_render = i >= num_eval_episodes
 
-        observation, info = env.reset()
+        if reset_seed_start is None:
+            observation, info = env.reset()
+        else:
+            observation, info = env.reset(options={"seed": int(reset_seed_start) + i})
             
         observation_history = []
         observation_history.append(np.asarray(observation).copy())

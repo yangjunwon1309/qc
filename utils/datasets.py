@@ -55,6 +55,7 @@ class Dataset(FrozenDict):
         self.p_aug = None  # Image augmentation probability; set outside the class.
         self.return_next_actions = False  # Whether to additionally return next actions; set outside the class.
         self.two_frame_history = False  # Gather previous observation by index at batch time.
+        self.train_start_indices = None  # Optional sequence starts for a fixed demonstration holdout.
 
         # Compute terminal and initial locations.
         self.terminal_locs = np.nonzero(self['terminals'] > 0)[0]
@@ -95,7 +96,15 @@ class Dataset(FrozenDict):
         return batch
 
     def sample_sequence(self, batch_size, sequence_length, discount):
-        idxs = np.random.randint(self.size - sequence_length + 1, size=batch_size)
+        if self.train_start_indices is None:
+            idxs = np.random.randint(self.size - sequence_length + 1, size=batch_size)
+        else:
+            starts = np.asarray(self.train_start_indices, dtype=np.int64)
+            if starts.ndim != 1 or starts.size == 0:
+                raise ValueError("train_start_indices must be a non-empty 1D array")
+            if np.any(starts < 0) or np.any(starts > self.size - sequence_length):
+                raise ValueError("train_start_indices contain a sequence that exceeds dataset bounds")
+            idxs = np.random.choice(starts, size=batch_size, replace=True)
         
         data = {k: v[idxs] for k, v in self.items()}
 

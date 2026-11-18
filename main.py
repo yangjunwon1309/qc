@@ -46,6 +46,8 @@ flags.DEFINE_string('robomimic_observations', None, 'Optional row-aligned v2.0m 
 flags.DEFINE_string('robomimic_next_observations', None, 'Optional row-aligned v2.0m reconstructed next-observation .npy memmap.')
 flags.DEFINE_string('robomimic_observation_metadata', None, 'Metadata JSON for v2.0m reconstructed observation memmaps.')
 flags.DEFINE_bool('robomimic_canonicalize_relative_pose', False, 'Rebuild hand-relative pose from EEF and object world poses in v2.0m inputs.')
+flags.DEFINE_integer('robomimic_holdout_better_demos', 0, 'Exclude this many seed-0 sampled better demos from offline sequence starts.')
+flags.DEFINE_integer('eval_reset_seed_start', -1, 'If nonnegative, reset evaluation episode i with seed start+i.')
 
 flags.DEFINE_integer('offline_steps', 1000000, 'Number of online steps.')
 flags.DEFINE_integer('online_steps', 1000000, 'Number of online steps.')
@@ -144,6 +146,55 @@ def _array_content_sha256(array):
     contiguous = np.ascontiguousarray(value)
     digest.update(memoryview(contiguous).cast('B'))
     return digest.hexdigest()
+
+
+def _robomimic_training_starts(env_name, holdout_count, seed, horizon):
+    """Return sequence starts outside a deterministic better-demo holdout."""
+    if holdout_count <= 0:
+        return None, None
+    if not is_robomimic_env(env_name):
+        raise ValueError('--robomimic_holdout_better_demos is only valid for robomimic datasets')
+    import h5py
+    from envs.robomimic_utils import _check_dataset_exists
+
+    dataset_path = Path(_check_dataset_exists(env_name))
+    with h5py.File(dataset_path, 'r') as source:
+        names = sorted(source['data'].keys(), key=lambda name: int(name.removeprefix('demo_')))
+        better = [
+            value.decode('utf-8') if isinstance(value, bytes) else str(value)
+            for value in source['mask/better'][:]
+        ]
+        better = sorted(better, key=lambda name: int(name.removeprefix('demo_')))
+        if holdout_count >= len(better):
+            raise ValueError('better-demo holdout must be smaller than the better-demo pool')
+        rng = np.random.default_rng(seed)
+        selected = sorted(rng.choice(better, size=holdout_count, replace=False).tolist(),
+                          key=lambda name: int(name.removeprefix('demo_')))
+        heldout = set(selected)
+        row_count = sum(len(source[f'data/{name}/actions']) for name in names)
+        starts = []
+        rows = []
+        cursor = 0
+        for name in names:
+            length = len(source[f'data/{name}/actions'])
+            lo, hi = cursor, cursor + length
+            if name not in heldout:
+                stop = min(hi, row_count - horizon + 1)
+                if stop > lo:
+                    starts.extend(range(lo, stop))
+            rows.append({'demo': name, 'row_start': lo, 'row_stop': hi,
+                         'held_out': name in heldout, 'frames': length})
+            cursor = hi
+    metadata = {
+        'schema_version': 'qc_robomimic_demo_holdout_v1',
+        'dataset_path': str(dataset_path.resolve()),
+        'seed': int(seed),
+        'selection': 'numpy.default_rng(seed).choice(mask/better, without replacement)',
+        'heldout_better_demos': selected,
+        'training_start_count': len(starts),
+        'demos': rows,
+    }
+    return np.asarray(starts, dtype=np.int64), metadata
 
 
 def _load_contrast_pairs(manifest_path, expected_hash, expected_dataset_id, expected_graph_hash,
@@ -312,6 +363,13 @@ def main(_):
         raise ValueError("--agent.critic_mode must be 'td', 'graph', or 'graph_direct'")
     if config.get('graph_target_unit', 'steps') != 'steps':
         raise ValueError("QC graph-target training currently supports --agent.graph_target_unit=steps only")
+    if config.get('bc_only', False):
+        if FLAGS.online_steps != 0 or config.get('actor_type') != 'best-of-n':
+            raise ValueError('bc_only requires offline training and the chunked best-of-n flow actor')
+        if config.get('actor_num_samples') != 1:
+            raise ValueError('bc_only requires one unscored flow proposal (actor_num_samples=1)')
+        if FLAGS.graph_targets is not None or FLAGS.contrast_pairs is not None or FLAGS.bc_weights is not None:
+            raise ValueError('bc_only does not accept graph targets, contrast pairs, or BC weights')
     graph_target_kind = config.get('graph_target_kind', 'regret')
     if graph_target_kind not in {'cost', 'regret', 'discounted'}:
         raise ValueError("--agent.graph_target_kind must be 'cost', 'regret', or 'discounted'")
@@ -370,60 +428,76 @@ def main(_):
         )
 
     v20m_action_metadata = None
+    observation_override_args = (
+        FLAGS.robomimic_observations, FLAGS.robomimic_next_observations,
+        FLAGS.robomimic_observation_metadata,
+    )
+    has_observation_override = all(value is not None for value in observation_override_args)
+    if any(value is not None for value in observation_override_args) and not has_observation_override:
+        raise ValueError('all v2.0m observation override paths are required together')
+    if FLAGS.robomimic_canonicalize_relative_pose != has_observation_override:
+        raise ValueError('relative-pose reconstruction flag and disk observation overrides must be enabled together')
+
     if FLAGS.robomimic_absolute_actions is not None:
         if not is_robomimic_env(FLAGS.env_name) or not FLAGS.env_name.startswith("square"):
             raise ValueError('v2.0m absolute actions are supported only for Square robomimic MH')
         if FLAGS.robomimic_action_metadata is None:
             raise ValueError('--robomimic_action_metadata is required with absolute actions')
-        import hashlib
-        from envs.v20m_utils import AbsoluteActionHistoryWrapper, load_action_override, load_observation_override
-        from envs.robomimic_utils import _check_dataset_exists
+    elif FLAGS.robomimic_action_metadata is not None:
+        raise ValueError('--robomimic_action_metadata requires --robomimic_absolute_actions')
 
+    if (FLAGS.robomimic_absolute_actions is not None or has_observation_override
+            or FLAGS.robomimic_two_frame_history):
+        if not is_robomimic_env(FLAGS.env_name):
+            raise ValueError('v2.0m action, observation, and history options require robomimic')
+        import hashlib
+        from envs.robomimic_utils import _check_dataset_exists
         dataset_path = Path(_check_dataset_exists(FLAGS.env_name))
         file_digest = hashlib.sha256()
         with dataset_path.open('rb') as dataset_file:
             for block in iter(lambda: dataset_file.read(1024 * 1024), b''):
                 file_digest.update(block)
-        file_hash = file_digest.hexdigest()
-        expected_dataset_id = f"robomimic:{FLAGS.env_name}:{file_hash}"
-        action_override, v20m_action_metadata = load_action_override(
-            FLAGS.robomimic_absolute_actions,
-            FLAGS.robomimic_action_metadata,
-            train_dataset['observations'],
-            expected_dataset_id,
-        )
+        expected_dataset_id = f"robomimic:{FLAGS.env_name}:{file_digest.hexdigest()}"
         fields = dict(train_dataset)
-        fields['actions'] = action_override
-        observation_override_args = (
-            FLAGS.robomimic_observations, FLAGS.robomimic_next_observations,
-            FLAGS.robomimic_observation_metadata,
-        )
-        if any(value is not None for value in observation_override_args):
-            if not all(value is not None for value in observation_override_args):
-                raise ValueError('all v2.0m observation override paths are required together')
+        if FLAGS.robomimic_absolute_actions is not None:
+            from envs.v20m_utils import load_action_override
+            action_override, v20m_action_metadata = load_action_override(
+                FLAGS.robomimic_absolute_actions,
+                FLAGS.robomimic_action_metadata,
+                train_dataset['observations'],
+                expected_dataset_id,
+            )
+            fields['actions'] = action_override
+        if has_observation_override:
+            from envs.v20m_utils import load_observation_override
             obs_override, next_obs_override, _ = load_observation_override(
-                FLAGS.robomimic_observations,
-                FLAGS.robomimic_next_observations,
-                FLAGS.robomimic_observation_metadata,
+                *observation_override_args,
                 train_dataset['observations'], train_dataset['next_observations'], expected_dataset_id,
             )
             fields['observations'] = obs_override
             fields['next_observations'] = next_obs_override
-        if FLAGS.robomimic_canonicalize_relative_pose != all(value is not None for value in observation_override_args):
-            raise ValueError('relative-pose reconstruction flag and disk observation overrides must be enabled together')
         train_dataset = Dataset.create(**fields)
-        env = AbsoluteActionHistoryWrapper(
-            env, v20m_action_metadata, two_frame_history=FLAGS.robomimic_two_frame_history,
-            canonicalize_relative_pose=FLAGS.robomimic_canonicalize_relative_pose,
-        )
-        eval_env = AbsoluteActionHistoryWrapper(
-            eval_env, v20m_action_metadata, two_frame_history=FLAGS.robomimic_two_frame_history,
-            canonicalize_relative_pose=FLAGS.robomimic_canonicalize_relative_pose,
-        )
-    elif (FLAGS.robomimic_action_metadata is not None or FLAGS.robomimic_two_frame_history
-          or FLAGS.robomimic_canonicalize_relative_pose or FLAGS.robomimic_observations is not None
-          or FLAGS.robomimic_next_observations is not None or FLAGS.robomimic_observation_metadata is not None):
-        raise ValueError('v2.0m metadata, history, and pose reconstruction require --robomimic_absolute_actions')
+
+        if FLAGS.robomimic_absolute_actions is not None:
+            from envs.v20m_utils import AbsoluteActionHistoryWrapper
+            env = AbsoluteActionHistoryWrapper(
+                env, v20m_action_metadata, two_frame_history=FLAGS.robomimic_two_frame_history,
+                canonicalize_relative_pose=FLAGS.robomimic_canonicalize_relative_pose,
+            )
+            eval_env = AbsoluteActionHistoryWrapper(
+                eval_env, v20m_action_metadata, two_frame_history=FLAGS.robomimic_two_frame_history,
+                canonicalize_relative_pose=FLAGS.robomimic_canonicalize_relative_pose,
+            )
+        elif FLAGS.robomimic_two_frame_history or FLAGS.robomimic_canonicalize_relative_pose:
+            from envs.v20m_utils import ObservationHistoryWrapper
+            env = ObservationHistoryWrapper(
+                env, two_frame_history=FLAGS.robomimic_two_frame_history,
+                canonicalize_relative_pose=FLAGS.robomimic_canonicalize_relative_pose,
+            )
+            eval_env = ObservationHistoryWrapper(
+                eval_env, two_frame_history=FLAGS.robomimic_two_frame_history,
+                canonicalize_relative_pose=FLAGS.robomimic_canonicalize_relative_pose,
+            )
 
     direct_scorer = None
     if direct_q_mode:
@@ -602,6 +676,23 @@ def main(_):
     
     train_dataset = process_train_dataset(train_dataset)
     train_dataset.two_frame_history = bool(FLAGS.robomimic_two_frame_history)
+    if FLAGS.robomimic_holdout_better_demos > 0:
+        if FLAGS.online_steps != 0 or not is_robomimic_env(FLAGS.env_name):
+            raise ValueError('the better-demo holdout requires offline-only robomimic training')
+        train_starts, split_metadata = _robomimic_training_starts(
+            FLAGS.env_name, FLAGS.robomimic_holdout_better_demos, FLAGS.seed, FLAGS.horizon_length,
+        )
+        if len(train_dataset['observations']) != sum(item['frames'] for item in split_metadata['demos']):
+            raise ValueError('HDF5 flattened demo order does not match the QC dataset row count')
+        train_dataset.train_start_indices = train_starts
+        split_metadata['training_starts_content_sha256'] = _array_content_sha256(train_starts)
+        split_path = Path(FLAGS.save_dir) / 'training_data_split.json'
+        split_path.write_text(json.dumps(split_metadata, indent=2, sort_keys=True) + '\n')
+        print(
+            f"Held out {len(split_metadata['heldout_better_demos'])} better demos; "
+            f"training sequence starts={len(train_starts)}",
+            flush=True,
+        )
     example_batch = train_dataset.sample(())
     
     agent_class = agents[config['agent_name']]
@@ -687,6 +778,8 @@ def main(_):
                 num_video_episodes=FLAGS.video_episodes,
                 video_frame_skip=FLAGS.video_frame_skip,
             )
+            if FLAGS.eval_reset_seed_start >= 0:
+                eval_kwargs['reset_seed_start'] = FLAGS.eval_reset_seed_start
             if direct_q_mode:
                 action_dim = example_batch["actions"].shape[-1]
                 eval_kwargs['action_selector'] = _direct_action_selector(
