@@ -42,7 +42,10 @@ flags.DEFINE_bool('eval_bc_also', False, 'Evaluate the same actor checkpoint wit
 flags.DEFINE_string('robomimic_absolute_actions', None, 'Optional v2.0m normalized absolute-pose action .npy memmap.')
 flags.DEFINE_string('robomimic_action_metadata', None, 'Metadata JSON for the v2.0m absolute-pose action array.')
 flags.DEFINE_bool('robomimic_two_frame_history', False, 'Use [obs_(t-1), obs_t] for robomimic actor and critic inputs.')
-flags.DEFINE_bool('robomimic_canonicalize_relative_quat', False, 'Canonicalize the xyzw hand-relative quaternion hemisphere for v2.0m inputs.')
+flags.DEFINE_string('robomimic_observations', None, 'Optional row-aligned v2.0m reconstructed observation .npy memmap.')
+flags.DEFINE_string('robomimic_next_observations', None, 'Optional row-aligned v2.0m reconstructed next-observation .npy memmap.')
+flags.DEFINE_string('robomimic_observation_metadata', None, 'Metadata JSON for v2.0m reconstructed observation memmaps.')
+flags.DEFINE_bool('robomimic_canonicalize_relative_pose', False, 'Rebuild hand-relative pose from EEF and object world poses in v2.0m inputs.')
 
 flags.DEFINE_integer('offline_steps', 1000000, 'Number of online steps.')
 flags.DEFINE_integer('online_steps', 1000000, 'Number of online steps.')
@@ -373,7 +376,7 @@ def main(_):
         if FLAGS.robomimic_action_metadata is None:
             raise ValueError('--robomimic_action_metadata is required with absolute actions')
         import hashlib
-        from envs.v20m_utils import AbsoluteActionHistoryWrapper, load_action_override
+        from envs.v20m_utils import AbsoluteActionHistoryWrapper, load_action_override, load_observation_override
         from envs.robomimic_utils import _check_dataset_exists
 
         dataset_path = Path(_check_dataset_exists(FLAGS.env_name))
@@ -391,18 +394,36 @@ def main(_):
         )
         fields = dict(train_dataset)
         fields['actions'] = action_override
+        observation_override_args = (
+            FLAGS.robomimic_observations, FLAGS.robomimic_next_observations,
+            FLAGS.robomimic_observation_metadata,
+        )
+        if any(value is not None for value in observation_override_args):
+            if not all(value is not None for value in observation_override_args):
+                raise ValueError('all v2.0m observation override paths are required together')
+            obs_override, next_obs_override, _ = load_observation_override(
+                FLAGS.robomimic_observations,
+                FLAGS.robomimic_next_observations,
+                FLAGS.robomimic_observation_metadata,
+                train_dataset['observations'], train_dataset['next_observations'], expected_dataset_id,
+            )
+            fields['observations'] = obs_override
+            fields['next_observations'] = next_obs_override
+        if FLAGS.robomimic_canonicalize_relative_pose != all(value is not None for value in observation_override_args):
+            raise ValueError('relative-pose reconstruction flag and disk observation overrides must be enabled together')
         train_dataset = Dataset.create(**fields)
         env = AbsoluteActionHistoryWrapper(
             env, v20m_action_metadata, two_frame_history=FLAGS.robomimic_two_frame_history,
-            canonicalize_relative_quat=FLAGS.robomimic_canonicalize_relative_quat,
+            canonicalize_relative_pose=FLAGS.robomimic_canonicalize_relative_pose,
         )
         eval_env = AbsoluteActionHistoryWrapper(
             eval_env, v20m_action_metadata, two_frame_history=FLAGS.robomimic_two_frame_history,
-            canonicalize_relative_quat=FLAGS.robomimic_canonicalize_relative_quat,
+            canonicalize_relative_pose=FLAGS.robomimic_canonicalize_relative_pose,
         )
     elif (FLAGS.robomimic_action_metadata is not None or FLAGS.robomimic_two_frame_history
-          or FLAGS.robomimic_canonicalize_relative_quat):
-        raise ValueError('v2.0m metadata, history, and quaternion canonicalization require --robomimic_absolute_actions')
+          or FLAGS.robomimic_canonicalize_relative_pose or FLAGS.robomimic_observations is not None
+          or FLAGS.robomimic_next_observations is not None or FLAGS.robomimic_observation_metadata is not None):
+        raise ValueError('v2.0m metadata, history, and pose reconstruction require --robomimic_absolute_actions')
 
     direct_scorer = None
     if direct_q_mode:
@@ -558,9 +579,6 @@ def main(_):
         """
 
         ds = Dataset.create(**ds)
-        if FLAGS.robomimic_canonicalize_relative_quat:
-            from envs.v20m_utils import canonicalize_relative_quaternion_fields
-            ds = Dataset.create(**canonicalize_relative_quaternion_fields(ds))
         if FLAGS.dataset_proportion < 1.0:
             new_size = int(len(ds['masks']) * FLAGS.dataset_proportion)
             ds = Dataset.create(
