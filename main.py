@@ -42,6 +42,7 @@ flags.DEFINE_bool('eval_bc_also', False, 'Evaluate the same actor checkpoint wit
 flags.DEFINE_string('robomimic_absolute_actions', None, 'Optional v2.0m normalized absolute-pose action .npy memmap.')
 flags.DEFINE_string('robomimic_action_metadata', None, 'Metadata JSON for the v2.0m absolute-pose action array.')
 flags.DEFINE_bool('robomimic_two_frame_history', False, 'Use [obs_(t-1), obs_t] for robomimic actor and critic inputs.')
+flags.DEFINE_bool('robomimic_canonicalize_relative_quat', False, 'Canonicalize the xyzw hand-relative quaternion hemisphere for v2.0m inputs.')
 
 flags.DEFINE_integer('offline_steps', 1000000, 'Number of online steps.')
 flags.DEFINE_integer('online_steps', 1000000, 'Number of online steps.')
@@ -393,12 +394,15 @@ def main(_):
         train_dataset = Dataset.create(**fields)
         env = AbsoluteActionHistoryWrapper(
             env, v20m_action_metadata, two_frame_history=FLAGS.robomimic_two_frame_history,
+            canonicalize_relative_quat=FLAGS.robomimic_canonicalize_relative_quat,
         )
         eval_env = AbsoluteActionHistoryWrapper(
             eval_env, v20m_action_metadata, two_frame_history=FLAGS.robomimic_two_frame_history,
+            canonicalize_relative_quat=FLAGS.robomimic_canonicalize_relative_quat,
         )
-    elif FLAGS.robomimic_action_metadata is not None or FLAGS.robomimic_two_frame_history:
-        raise ValueError('v2.0m action metadata and history require --robomimic_absolute_actions')
+    elif (FLAGS.robomimic_action_metadata is not None or FLAGS.robomimic_two_frame_history
+          or FLAGS.robomimic_canonicalize_relative_quat):
+        raise ValueError('v2.0m metadata, history, and quaternion canonicalization require --robomimic_absolute_actions')
 
     direct_scorer = None
     if direct_q_mode:
@@ -554,6 +558,9 @@ def main(_):
         """
 
         ds = Dataset.create(**ds)
+        if FLAGS.robomimic_canonicalize_relative_quat:
+            from envs.v20m_utils import canonicalize_relative_quaternion_fields
+            ds = Dataset.create(**canonicalize_relative_quaternion_fields(ds))
         if FLAGS.dataset_proportion < 1.0:
             new_size = int(len(ds['masks']) * FLAGS.dataset_proportion)
             ds = Dataset.create(

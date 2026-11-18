@@ -40,6 +40,31 @@ def load_action_override(action_path, metadata_path, observations, dataset_id):
     return actions, metadata
 
 
+def canonicalize_relative_quaternion(observations):
+    """Return observations with the xyzw hand-relative quaternion in one hemisphere.
+
+    Quaternion ``q`` and ``-q`` encode the same rotation, but an actor sees
+    different input vectors. Dataset and live robosuite observations can pick
+    opposite signs for the relative pose, so use w >= 0 consistently.
+    """
+    value = np.array(observations, dtype=np.float32, copy=True)
+    if value.shape[-1] < 16:
+        raise ValueError("relative-quaternion canonicalization requires obs[12:16]")
+    quaternion = value[..., 12:16]
+    flip = quaternion[..., 3] < 0
+    quaternion[flip] *= -1.0
+    return value
+
+
+def canonicalize_relative_quaternion_fields(fields):
+    """Canonicalize QC observations and next observations without changing rows."""
+    result = dict(fields)
+    for key in ("observations", "next_observations"):
+        if key in result:
+            result[key] = canonicalize_relative_quaternion(result[key])
+    return result
+
+
 def rot6d_to_matrix(value):
     """Decode the row-major first-two-rows representation used by v2.0m."""
     value = np.asarray(value, dtype=np.float64)
@@ -60,13 +85,14 @@ def rot6d_to_matrix(value):
 class AbsoluteActionHistoryWrapper(gym.Wrapper):
     """Decode normalized absolute-pose actions and optionally stack two obs."""
 
-    def __init__(self, env, metadata, *, two_frame_history: bool):
+    def __init__(self, env, metadata, *, two_frame_history: bool, canonicalize_relative_quat: bool = False):
         super().__init__(env)
         self.action_min = np.asarray(metadata["action_min"], dtype=np.float32)
         self.action_max = np.asarray(metadata["action_max"], dtype=np.float32)
         if self.action_min.shape != (10,) or self.action_max.shape != (10,):
             raise ValueError("v2.0m action bounds must each have dimension 10")
         self.two_frame_history = bool(two_frame_history)
+        self.canonicalize_relative_quat = bool(canonicalize_relative_quat)
         self._previous_observation = None
         low = np.full(10, -1.0, dtype=np.float32)
         high = np.full(10, 1.0, dtype=np.float32)
@@ -80,6 +106,8 @@ class AbsoluteActionHistoryWrapper(gym.Wrapper):
 
     def _observation(self, current):
         current = np.asarray(current, dtype=np.float32)
+        if self.canonicalize_relative_quat:
+            current = canonicalize_relative_quaternion(current)
         if not self.two_frame_history:
             return current
         previous = current if self._previous_observation is None else self._previous_observation
