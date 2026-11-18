@@ -88,7 +88,7 @@ class FrameStackWrapper(gymnasium.Wrapper):
         return self.get_observation(), reward, terminated, truncated, info
 
 
-def make_env_and_datasets(env_name, frame_stack=None, action_clip_eps=1e-5):
+def make_env_and_datasets(env_name, frame_stack=None, action_clip_eps=1e-5, robomimic_input_type=None):
     """Make offline RL environment and datasets.
 
     Args:
@@ -130,8 +130,8 @@ def make_env_and_datasets(env_name, frame_stack=None, action_clip_eps=1e-5):
         # RoboMimic.
         from envs import robomimic_utils
 
-        env = robomimic_utils.make_env(env_name, seed=0)
-        eval_env = robomimic_utils.make_env(env_name, seed=42)
+        env = robomimic_utils.make_env(env_name, seed=0, controller_input_type=robomimic_input_type)
+        eval_env = robomimic_utils.make_env(env_name, seed=42, controller_input_type=robomimic_input_type)
         env = EpisodeMonitor(env)
         eval_env = EpisodeMonitor(eval_env)
         dataset = robomimic_utils.get_dataset(env, env_name)

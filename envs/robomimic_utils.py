@@ -46,7 +46,7 @@ def _get_max_episode_length(env_name):
         raise ValueError(f"Unsupported environment: {env_name}")
 
 
-def make_env(env_name, seed=0):
+def make_env(env_name, seed=0, controller_input_type=None):
     """
     NOTE: should get_dataset() first, so that the metadata is downloaded before creating the environment
     """
@@ -54,6 +54,12 @@ def make_env(env_name, seed=0):
     dataset_path = _check_dataset_exists(env_name)
 
     env_meta = FileUtils.get_env_metadata_from_dataset(dataset_path)
+    if controller_input_type is not None:
+        if controller_input_type not in {"delta", "absolute"}:
+            raise ValueError("controller_input_type must be 'delta' or 'absolute'")
+        right = env_meta["env_kwargs"]["controller_configs"]["body_parts"]["right"]
+        right["input_type"] = controller_input_type
+        right["control_delta"] = controller_input_type == "delta"
     max_episode_length = _get_max_episode_length(env_name)
     
     env = EnvUtils.create_env_from_metadata(
@@ -61,6 +67,10 @@ def make_env(env_name, seed=0):
         render=False, 
         render_offscreen=False,
     )
+    if controller_input_type is not None:
+        actual = env.env.robots[0].controller.input_type
+        if actual != controller_input_type:
+            raise RuntimeError(f"robosuite controller input_type={actual!r}, expected {controller_input_type!r}")
     env = RobomimicLowdimWrapper(env, low_dim_keys=low_dim_keys["low_dim"], max_episode_length=max_episode_length)
     env.seed(seed)
     

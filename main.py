@@ -39,6 +39,9 @@ flags.DEFINE_string('contrast_pair_dataset_id', None, 'Expected robomimic datase
 flags.DEFINE_string('contrast_pair_graph_hash', None, 'Expected graph hash for contrast pair targets.')
 flags.DEFINE_string('direct_q_config', None, 'direct graph-Q scorer JSON configuration.')
 flags.DEFINE_bool('eval_bc_also', False, 'Evaluate the same actor checkpoint with one unscored BC proposal.')
+flags.DEFINE_string('robomimic_absolute_actions', None, 'Optional v2.0m normalized absolute-pose action .npy memmap.')
+flags.DEFINE_string('robomimic_action_metadata', None, 'Metadata JSON for the v2.0m absolute-pose action array.')
+flags.DEFINE_bool('robomimic_two_frame_history', False, 'Use [obs_(t-1), obs_t] for robomimic actor and critic inputs.')
 
 flags.DEFINE_integer('offline_steps', 1000000, 'Number of online steps.')
 flags.DEFINE_integer('online_steps', 1000000, 'Number of online steps.')
@@ -357,7 +360,45 @@ def main(_):
             compact_dataset=False,
         )
     else:
-        env, eval_env, train_dataset, val_dataset = make_env_and_datasets(FLAGS.env_name)
+        env, eval_env, train_dataset, val_dataset = make_env_and_datasets(
+            FLAGS.env_name,
+            robomimic_input_type=("absolute" if FLAGS.robomimic_absolute_actions is not None else None),
+        )
+
+    v20m_action_metadata = None
+    if FLAGS.robomimic_absolute_actions is not None:
+        if not is_robomimic_env(FLAGS.env_name) or not FLAGS.env_name.startswith("square"):
+            raise ValueError('v2.0m absolute actions are supported only for Square robomimic MH')
+        if FLAGS.robomimic_action_metadata is None:
+            raise ValueError('--robomimic_action_metadata is required with absolute actions')
+        import hashlib
+        from envs.v20m_utils import AbsoluteActionHistoryWrapper, load_action_override
+        from envs.robomimic_utils import _check_dataset_exists
+
+        dataset_path = Path(_check_dataset_exists(FLAGS.env_name))
+        file_digest = hashlib.sha256()
+        with dataset_path.open('rb') as dataset_file:
+            for block in iter(lambda: dataset_file.read(1024 * 1024), b''):
+                file_digest.update(block)
+        file_hash = file_digest.hexdigest()
+        expected_dataset_id = f"robomimic:{FLAGS.env_name}:{file_hash}"
+        action_override, v20m_action_metadata = load_action_override(
+            FLAGS.robomimic_absolute_actions,
+            FLAGS.robomimic_action_metadata,
+            train_dataset['observations'],
+            expected_dataset_id,
+        )
+        fields = dict(train_dataset)
+        fields['actions'] = action_override
+        train_dataset = Dataset.create(**fields)
+        env = AbsoluteActionHistoryWrapper(
+            env, v20m_action_metadata, two_frame_history=FLAGS.robomimic_two_frame_history,
+        )
+        eval_env = AbsoluteActionHistoryWrapper(
+            eval_env, v20m_action_metadata, two_frame_history=FLAGS.robomimic_two_frame_history,
+        )
+    elif FLAGS.robomimic_action_metadata is not None or FLAGS.robomimic_two_frame_history:
+        raise ValueError('v2.0m action metadata and history require --robomimic_absolute_actions')
 
     direct_scorer = None
     if direct_q_mode:
@@ -535,6 +576,7 @@ def main(_):
         return ds
     
     train_dataset = process_train_dataset(train_dataset)
+    train_dataset.two_frame_history = bool(FLAGS.robomimic_two_frame_history)
     example_batch = train_dataset.sample(())
     
     agent_class = agents[config['agent_name']]

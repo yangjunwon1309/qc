@@ -54,6 +54,7 @@ class Dataset(FrozenDict):
         self.frame_stack = None  # Number of frames to stack; set outside the class.
         self.p_aug = None  # Image augmentation probability; set outside the class.
         self.return_next_actions = False  # Whether to additionally return next actions; set outside the class.
+        self.two_frame_history = False  # Gather previous observation by index at batch time.
 
         # Compute terminal and initial locations.
         self.terminal_locs = np.nonzero(self['terminals'] > 0)[0]
@@ -68,6 +69,10 @@ class Dataset(FrozenDict):
         if idxs is None:
             idxs = self.get_random_idxs(batch_size)
         batch = self.get_subset(idxs)
+        if self.two_frame_history:
+            current = self['observations'][idxs]
+            batch['observations'] = self._history_at(idxs)
+            batch['next_observations'] = np.concatenate((current, batch['next_observations']), axis=-1)
         if self.frame_stack is not None:
             # Stack frames.
             initial_state_idxs = self.initial_locs[np.searchsorted(self.initial_locs, idxs, side='right') - 1]
@@ -101,6 +106,11 @@ class Dataset(FrozenDict):
         # Batch fetch data to avoid loops
         batch_observations = self['observations'][all_idxs].reshape(batch_size, sequence_length, *self['observations'].shape[1:])
         batch_next_observations = self['next_observations'][all_idxs].reshape(batch_size, sequence_length, *self['next_observations'].shape[1:])
+        if self.two_frame_history:
+            batch_history = self._history_at(all_idxs).reshape(batch_size, sequence_length, -1)
+            batch_next_observations = np.concatenate((batch_observations, batch_next_observations), axis=-1)
+        else:
+            batch_history = batch_observations
         batch_actions = self['actions'][all_idxs].reshape(batch_size, sequence_length, *self['actions'].shape[1:])
         batch_rewards = self['rewards'][all_idxs].reshape(batch_size, sequence_length, *self['rewards'].shape[1:])
         batch_masks = self['masks'][all_idxs].reshape(batch_size, sequence_length, *self['masks'].shape[1:])
@@ -134,7 +144,7 @@ class Dataset(FrozenDict):
             observations = batch_observations.transpose(0, 2, 3, 1, 4)  # (batch_size, h, w, sequence_length, c)
             next_observations = batch_next_observations.transpose(0, 2, 3, 1, 4)  # (batch_size, h, w, sequence_length, c)
         else:  # State data: maintain (batch, seq, state_dim) shape
-            observations = batch_observations  # (batch_size, sequence_length, state_dim)
+            observations = batch_history  # (batch_size, sequence_length, state_dim[/two-frame])
             next_observations = batch_next_observations  # (batch_size, sequence_length, state_dim)
         
         # Maintain the 3D shape of actions and next_actions, consistent with the original function
@@ -142,7 +152,7 @@ class Dataset(FrozenDict):
         next_actions = batch_next_actions  # (batch_size, sequence_length, action_dim)
         
         result = dict(
-            observations=data['observations'].copy(),
+            observations=self._history_at(idxs) if self.two_frame_history else data['observations'].copy(),
             full_observations=observations,
             actions=actions,
             masks=masks,
@@ -156,6 +166,17 @@ class Dataset(FrozenDict):
             if key in data:
                 result[key] = data[key].copy()
         return result
+
+    def _history_at(self, indices):
+        """Build [obs_(t-1), obs_t] from row indices without storing copies."""
+        indices = np.asarray(indices, dtype=np.int64)
+        previous = np.maximum(indices - 1, 0)
+        if self.terminal_locs.size:
+            demo_starts = np.concatenate(([0], self.terminal_locs[:-1] + 1))
+            starts = demo_starts[np.searchsorted(demo_starts, indices, side='right') - 1]
+            previous = np.maximum(previous, starts)
+        observations = self['observations']
+        return np.concatenate((observations[previous], observations[indices]), axis=-1)
 
     def get_subset(self, idxs):
         """Return a subset of the dataset given the indices."""

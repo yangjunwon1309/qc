@@ -1,0 +1,103 @@
+"""Action and observation adapters for the robomimic v2.0m experiment."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import gymnasium as gym
+import numpy as np
+from gymnasium.spaces import Box
+from scipy.spatial.transform import Rotation
+
+
+def array_content_sha256(array) -> str:
+    value = np.asarray(array)
+    digest = hashlib.sha256()
+    digest.update(value.dtype.str.encode() + b"\0")
+    digest.update(json.dumps(list(value.shape), separators=(",", ":")).encode() + b"\0")
+    digest.update(memoryview(np.ascontiguousarray(value)).cast("B"))
+    return digest.hexdigest()
+
+
+def load_action_override(action_path, metadata_path, observations, dataset_id):
+    """Load converted actions as a read-only memmap and verify QC row order."""
+    metadata = json.loads(Path(metadata_path).read_text())
+    actions = np.load(action_path, mmap_mode="r", allow_pickle=False)
+    if actions.dtype != np.float32 or actions.ndim != 2 or actions.shape[1] != 10:
+        raise ValueError("v2.0m normalized actions must be an N x 10 float32 array")
+    if metadata.get("action_dim") != 10 or metadata.get("row_count") != len(observations):
+        raise ValueError("v2.0m action metadata row count or action dimension mismatch")
+    if metadata.get("dataset_id") != dataset_id:
+        raise ValueError("v2.0m action dataset ID mismatch")
+    if metadata.get("actions_normalized_sha256") != array_content_sha256(actions):
+        raise ValueError("v2.0m normalized action content hash mismatch")
+    if metadata.get("qc_observation_content_sha256") != array_content_sha256(observations):
+        raise ValueError("v2.0m action row order differs from QC observations")
+    if not np.all(np.isfinite(actions)) or np.max(np.abs(actions)) > 1.00001:
+        raise ValueError("v2.0m normalized actions are non-finite or outside [-1,1]")
+    return actions, metadata
+
+
+def rot6d_to_matrix(value):
+    """Decode the row-major first-two-rows representation used by v2.0m."""
+    value = np.asarray(value, dtype=np.float64)
+    first, second = value[:3], value[3:6]
+    norm_first = np.linalg.norm(first)
+    if norm_first < 1e-10:
+        raise ValueError("degenerate first rotation-6D row")
+    row0 = first / norm_first
+    second = second - np.dot(row0, second) * row0
+    norm_second = np.linalg.norm(second)
+    if norm_second < 1e-10:
+        raise ValueError("degenerate second rotation-6D row")
+    row1 = second / norm_second
+    row2 = np.cross(row0, row1)
+    return np.stack((row0, row1, row2), axis=0)
+
+
+class AbsoluteActionHistoryWrapper(gym.Wrapper):
+    """Decode normalized absolute-pose actions and optionally stack two obs."""
+
+    def __init__(self, env, metadata, *, two_frame_history: bool):
+        super().__init__(env)
+        self.action_min = np.asarray(metadata["action_min"], dtype=np.float32)
+        self.action_max = np.asarray(metadata["action_max"], dtype=np.float32)
+        if self.action_min.shape != (10,) or self.action_max.shape != (10,):
+            raise ValueError("v2.0m action bounds must each have dimension 10")
+        self.two_frame_history = bool(two_frame_history)
+        self._previous_observation = None
+        low = np.full(10, -1.0, dtype=np.float32)
+        high = np.full(10, 1.0, dtype=np.float32)
+        self.action_space = Box(low=low, high=high, dtype=np.float32)
+        if self.two_frame_history:
+            self.observation_space = Box(
+                low=np.concatenate((env.observation_space.low, env.observation_space.low), axis=-1),
+                high=np.concatenate((env.observation_space.high, env.observation_space.high), axis=-1),
+                dtype=env.observation_space.dtype,
+            )
+
+    def _observation(self, current):
+        current = np.asarray(current, dtype=np.float32)
+        if not self.two_frame_history:
+            return current
+        previous = current if self._previous_observation is None else self._previous_observation
+        self._previous_observation = current.copy()
+        return np.concatenate((previous, current), axis=-1)
+
+    def _decode_action(self, normalized):
+        action = np.clip(np.asarray(normalized, dtype=np.float32), -1.0, 1.0)
+        action = (action + 1.0) * 0.5
+        action = self.action_min + action * (self.action_max - self.action_min)
+        rotvec = Rotation.from_matrix(rot6d_to_matrix(action[3:9])).as_rotvec().astype(np.float32)
+        return np.concatenate((action[:3], rotvec, action[9:10])).astype(np.float32)
+
+    def reset(self, **kwargs):
+        observation, info = self.env.reset(**kwargs)
+        self._previous_observation = None
+        return self._observation(observation), info
+
+    def step(self, action):
+        observation, reward, terminated, truncated, info = self.env.step(self._decode_action(action))
+        return self._observation(observation), reward, terminated, truncated, info
