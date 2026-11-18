@@ -285,7 +285,7 @@ class ACFQLAgent(flax.struct.PyTreeNode):
         mode = agent.config.get('critic_mode', 'td')
         if not agent.config.get('bc_only', False) and mode not in {'graph', 'graph_direct'}:
             agent.target_update(new_network, 'critic')
-        elif mode == 'graph_direct' or agent.config.get('bc_only', False):
+        elif mode == 'graph_direct':
             # Keep the unused critic and target critic bit-identical even when
             # a caller supplies AdamW/weight decay in the shared optimizer.
             params = flax.core.unfreeze(new_network.params)
@@ -293,6 +293,10 @@ class ACFQLAgent(flax.struct.PyTreeNode):
             params['modules_critic'] = old_params['modules_critic']
             params['modules_target_critic'] = old_params['modules_target_critic']
             new_network = new_network.replace(params=flax.core.freeze(params))
+        # In BC-only mode, critic loss is a scalar zero and the actor objective
+        # has no critic term. With the shared QC optimizer's zero weight decay,
+        # critic gradients remain exactly zero, so preserve its original pytree
+        # type and skip target updates.
         return agent.replace(network=new_network, rng=new_rng), info
 
     @jax.jit
