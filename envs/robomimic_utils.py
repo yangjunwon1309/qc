@@ -68,7 +68,7 @@ def make_env(env_name, seed=0, controller_input_type=None):
         render_offscreen=False,
     )
     if controller_input_type is not None:
-        actual = env.env.robots[0].controller.input_type
+        actual = env.env.robots[0].composite_controller.get_controller("right").input_type
         if actual != controller_input_type:
             raise RuntimeError(f"robosuite controller input_type={actual!r}, expected {controller_input_type!r}")
     env = RobomimicLowdimWrapper(env, low_dim_keys=low_dim_keys["low_dim"], max_episode_length=max_episode_length)
