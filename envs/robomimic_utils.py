@@ -24,11 +24,30 @@ def is_robomimic_env(env_name):
     return task in ("lift", "can", "square", "transport", "tool_hang") and dataset_type in ("mh", "ph")
 
 
-low_dim_keys = {"low_dim": ('robot0_eef_pos',
+ROBOT0_LOW_DIM_KEYS = (
+    'robot0_eef_pos',
     'robot0_eef_quat',
     'robot0_gripper_qpos',
-    'object')}
-ObsUtils.initialize_obs_modality_mapping_from_dict(low_dim_keys)
+    'object',
+)
+TRANSPORT_LOW_DIM_KEYS = (
+    'robot0_eef_pos',
+    'robot0_eef_quat',
+    'robot0_gripper_qpos',
+    'robot1_eef_pos',
+    'robot1_eef_quat',
+    'robot1_gripper_qpos',
+    'object',
+)
+low_dim_keys = {"low_dim": ROBOT0_LOW_DIM_KEYS}
+ObsUtils.initialize_obs_modality_mapping_from_dict(
+    {"low_dim": tuple(key for key in TRANSPORT_LOW_DIM_KEYS if key != 'object') + ('object',)}
+)
+
+
+def low_dim_keys_for_env(env_name):
+    task = env_name.split("-")[0]
+    return TRANSPORT_LOW_DIM_KEYS if task == "transport" else ROBOT0_LOW_DIM_KEYS
 
 
 def _get_max_episode_length(env_name):
@@ -71,7 +90,9 @@ def make_env(env_name, seed=0, controller_input_type=None):
         actual = env.env.robots[0].composite_controller.get_controller("right").input_type
         if actual != controller_input_type:
             raise RuntimeError(f"robosuite controller input_type={actual!r}, expected {controller_input_type!r}")
-    env = RobomimicLowdimWrapper(env, low_dim_keys=low_dim_keys["low_dim"], max_episode_length=max_episode_length)
+    env = RobomimicLowdimWrapper(
+        env, low_dim_keys=low_dim_keys_for_env(env_name), max_episode_length=max_episode_length
+    )
     env.seed(seed)
     
     return env
@@ -121,9 +142,10 @@ def get_dataset(env, env_name):
     for ep in demos:
         a = np.array(rm_dataset["data/{}/actions".format(ep)])
         obs, next_obs = [], []
-        for k in low_dim_keys["low_dim"]:
+        selected_low_dim_keys = low_dim_keys_for_env(env_name)
+        for k in selected_low_dim_keys:
             obs.append(np.array(rm_dataset[f"data/{ep}/obs/{k}"]))
-        for k in low_dim_keys["low_dim"]:
+        for k in selected_low_dim_keys:
             next_obs.append(np.array(rm_dataset[f"data/{ep}/next_obs/{k}"]))
         obs = np.concatenate(obs, axis=-1)
         next_obs = np.concatenate(next_obs, axis=-1)
